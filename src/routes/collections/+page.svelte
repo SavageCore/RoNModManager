@@ -230,12 +230,20 @@
     const onCollectionsChanged = () => {
       void refresh();
     };
+    // Header and Profiles page can switch the active profile while this page
+    // stays mounted - reload so counts and toggles follow the new profile.
+    const onProfileChanged = () => {
+      void refresh();
+    };
     window.addEventListener("ron:collections-changed", onCollectionsChanged);
-    return () =>
+    window.addEventListener("ron:profile-changed", onProfileChanged);
+    return () => {
       window.removeEventListener(
         "ron:collections-changed",
         onCollectionsChanged,
       );
+      window.removeEventListener("ron:profile-changed", onProfileChanged);
+    };
   });
 </script>
 

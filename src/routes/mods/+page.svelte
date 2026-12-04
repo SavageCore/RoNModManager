@@ -1750,6 +1750,13 @@
     window.addEventListener("ron:metadata-refreshed", handleMetadataRefreshed);
     window.addEventListener("ron:tags-changed", handleTagsChanged);
     window.addEventListener("ron:mod-updates-checked", handleModUpdatesChecked);
+    // Header and Profiles page apply a profile without remounting this page,
+    // so reload the enabled list live. Without this the toggles keep showing
+    // the previous profile until restart/focus.
+    const handleProfileChanged = () => {
+      void refresh();
+    };
+    window.addEventListener("ron:profile-changed", handleProfileChanged);
 
     let unlistenFreeDownload: (() => void) | null = null;
     void listen<{
@@ -1821,6 +1828,7 @@
         "ron:mod-updates-checked",
         handleModUpdatesChecked,
       );
+      window.removeEventListener("ron:profile-changed", handleProfileChanged);
       if (unlistenDragDrop) {
         unlistenDragDrop();
       }
