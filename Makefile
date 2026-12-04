@@ -8,7 +8,7 @@ CARGO_MANIFEST   := src-tauri/Cargo.toml
 # Use ccache for faster local rebuilds (set RUSTC_WRAPPER= to override)
 export RUSTC_WRAPPER := ccache
 
-.PHONY: help install dev dev-xwayland dev-devtools build build-fast build-frontend release \
+.PHONY: help install deps dev dev-xwayland dev-devtools build build-fast build-frontend release \
         userscript-build userscript-upload \
         lint format check lint-frontend lint-backend fmt-backend clippy lint-all \
         test-frontend test-backend test \
@@ -24,7 +24,21 @@ help: ## Show available targets
 install: ## Install npm dependencies
 	npm install
 
-src-tauri/vendor/.cargo-lock-stamp: src-tauri/Cargo.lock
+# Locked npm dependencies, re-installed only when the lockfile or package.json
+# changes (npm ci fails fast if the two are inconsistent - that means the lock
+# is stale and needs `npm install`, not a release build on top of it).
+node_modules/.package-lock-stamp: package-lock.json package.json
+	npm ci
+	@touch $@
+
+userscript/node_modules/.package-lock-stamp: userscript/package-lock.json userscript/package.json
+	cd userscript && npm ci
+	@touch $@
+
+deps: node_modules/.package-lock-stamp ## Ensure locked npm dependencies are installed (skipped when in sync)
+
+src-tauri/vendor/.cargo-lock-stamp: src-tauri/Cargo.lock src-tauri/Cargo.toml
+	cargo fetch --manifest-path $(CARGO_MANIFEST)
 	cd src-tauri && cargo vendor vendor > .cargo/config.toml
 	@touch $@
 
@@ -45,21 +59,21 @@ watch: dev ## Watch for changes and rebuild Tauri application
 
 # ── Build ─────────────────────────────────────────────────────────────────────
 
-build: ## Build the full Tauri application (release, bundles)
+build: deps ## Build the full Tauri application (release, bundles)
 	npm run tauri build
 
-build-fast: ## Build with fast profile, no bundles (iteration builds)
+build-fast: deps ## Build with fast profile, no bundles (iteration builds)
 	TAURI_BUNDLE_TARGETS=none npm run tauri -- build --no-bundle -- --profile release-fast
 
-build-frontend: ## Build only the Svelte frontend with Vite
+build-frontend: deps ## Build only the Svelte frontend with Vite
 	npm run build
 
-release: ## Release build signed via dotenvx (requires .env with signing keys, DOTENV_KEYS_FILE to point at .env.keys outside the repo)
+release: deps ## Release build signed via dotenvx (requires .env with signing keys, DOTENV_KEYS_FILE to point at .env.keys outside the repo)
 	npm run release
 
 # ── Userscript ────────────────────────────────────────────────────────────────
 
-userscript-build: ## Build the Violentmonkey userscript into userscript/dist
+userscript-build: userscript/node_modules/.package-lock-stamp ## Build the Violentmonkey userscript into userscript/dist
 	cd userscript && npm run build
 
 userscript-upload: userscript-build ## Rebuild + upload the userscript to the latest GitHub release (requires gh auth)
@@ -151,9 +165,9 @@ flatpak-build-clean: ## Build Flatpak from scratch (run vendor first)
 		--gpg-sign=$(FLATPAK_GPG_KEY) \
 		--repo=flatpak-repo build-dir $(FLATPAK_MANIFEST)
 
-flatpak-build: vendor flatpak-build-clean ## Build Flatpak from local repo (run vendor first)
+flatpak-build: deps vendor flatpak-build-clean ## Build Flatpak from local repo (deps + vendor ensured first)
 
-flatpak-build-fast: ## Build Flatpak incrementally (keeps build dirs, uses ccache)
+flatpak-build-fast: deps vendor ## Build Flatpak incrementally (keeps build dirs, uses ccache)
 	flatpak-builder --user --keep-build-dirs --ccache --install-deps-from=flathub \
 		--gpg-sign=$(FLATPAK_GPG_KEY) \
 		--repo=flatpak-repo build-dir $(FLATPAK_MANIFEST)
@@ -184,7 +198,7 @@ flatpak-install-remote: ## Switch back to the official GitHub Pages remote (rest
 flatpak-run: ## Run the installed Flatpak
 	flatpak run $(FLATPAK_ID)
 
-flatpak: vendor update-appstream flatpak-build-clean flatpak-install ## Full local Flatpak pipeline (vendor → appstream → build → install)
+flatpak: deps vendor update-appstream flatpak-build-clean flatpak-install ## Full local Flatpak pipeline (deps → vendor → appstream → build → install)
 
 # ── Clean ─────────────────────────────────────────────────────────────────────
 
