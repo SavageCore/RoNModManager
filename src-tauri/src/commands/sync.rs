@@ -26,6 +26,9 @@ pub enum SyncAuth {
 
 struct SshClientHandler;
 
+/// Attempts per file before a stalled upload aborts the whole sync.
+const MAX_UPLOAD_ATTEMPTS: u32 = 3;
+
 impl client::Handler for SshClientHandler {
     type Error = russh::Error;
 
@@ -118,6 +121,10 @@ pub async fn sync_modpack_to_remote(
     let sftp = SftpSession::new(channel.into_stream())
         .await
         .map_err(|e| AppError::Validation(format!("Failed to create SFTP session: {e}")))?;
+    // russh-sftp defaults to a 10 s per-request timeout. Hosts that ack writes
+    // slowly (FileZilla tolerates this; we did not) surface as plain "Timeout"
+    // on large mod zips, so allow a full minute per request.
+    sftp.set_timeout(60);
 
     emit_progress("Scanning remote...", 5.0);
 
@@ -172,51 +179,46 @@ pub async fn sync_modpack_to_remote(
             let local_full = export_dir.join(rel_path.as_str());
             let remote_full = format!("{remote_path}/{rel_path}");
 
-            let mut local_file = tokio::fs::File::open(&local_full)
-                .await
-                .map_err(|e| AppError::Validation(format!("Failed to open {local_full:?}: {e}")))?;
-
-            let mut remote_file = sftp.create(&remote_full).await.map_err(|e| {
-                AppError::Validation(format!("Failed to create remote file {remote_full}: {e}"))
-            })?;
-
             let upload_start = std::time::Instant::now();
-            let mut bytes_written: u64 = 0;
-            let mut buf = vec![0u8; 1024 * 1024];
-
+            // Transient "Timeout" acks happen on slow hosts; retry the whole
+            // file so one stall does not abort a 57-file sync.
+            let mut attempt: u32 = 0;
             loop {
-                use tokio::io::AsyncReadExt;
-                let n = local_file.read(&mut buf).await.map_err(|e| {
-                    AppError::Validation(format!("Failed to read {local_full:?}: {e}"))
-                })?;
-                if n == 0 {
-                    break;
+                attempt += 1;
+                match upload_one_file(
+                    &app,
+                    &sftp,
+                    &local_full,
+                    &remote_full,
+                    rel_path,
+                    *local_size,
+                    pct,
+                    &counter_str,
+                    display,
+                    upload_start,
+                )
+                .await
+                {
+                    Ok(()) => break,
+                    Err(e) if attempt < MAX_UPLOAD_ATTEMPTS => {
+                        let _ = app.emit(
+                            "sync_progress",
+                            ProgressEvent {
+                                operation: "sync_uploading".to_string(),
+                                file: rel_path.clone(),
+                                percent: pct,
+                                message: format!(
+                                    "Retrying{counter_str} {display} (attempt {attempt}/{MAX_UPLOAD_ATTEMPTS}): {e}"
+                                ),
+                                total_bytes: Some(*local_size),
+                                processed_bytes: None,
+                            },
+                        );
+                        // `create` truncates, so the next attempt starts clean.
+                        tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
+                    }
+                    Err(e) => return Err(e),
                 }
-                remote_file.write_all(&buf[..n]).await.map_err(|e| {
-                    AppError::Validation(format!("Failed to write {remote_full}: {e}"))
-                })?;
-                bytes_written += n as u64;
-
-                let elapsed = upload_start.elapsed().as_secs_f64();
-                let speed_str = if elapsed > 0.001 {
-                    format!(
-                        " - {:.1} MiB/s",
-                        (bytes_written as f64 / 1_048_576.0) / elapsed
-                    )
-                } else {
-                    String::new()
-                };
-                let _ = app.emit(
-                    "sync_progress",
-                    ProgressEvent {
-                        operation: "sync_uploading".to_string(),
-                        file: rel_path.clone(),
-                        percent: pct,
-                        message: format!("Uploading{counter_str} {display}{speed_str}"),
-                        total_bytes: Some(*local_size),
-                        processed_bytes: Some(bytes_written),
-                    },
-                );
             }
 
             let elapsed = upload_start.elapsed().as_secs_f64();
@@ -279,6 +281,8 @@ pub async fn sync_modpack_to_remote(
         }
     }
 
+    let _ = sftp.close().await;
+
     let _ = app.emit(
         "sync_progress",
         ProgressEvent {
@@ -314,6 +318,81 @@ pub async fn test_sync_auth(state: State<'_, AppState>, auth: SyncAuth) -> Resul
     if !ok {
         return Err(AppError::Validation("Authentication failed".into()));
     }
+    Ok(())
+}
+
+/// Copies one local file to the remote path, waiting for the server to
+/// confirm every write and the close. `File::drop` only sends CLOSE
+/// fire-and-forget, so without the explicit `shutdown` below pending write
+/// acks are never awaited and the *next* file fails with a bare "Timeout".
+#[allow(clippy::too_many_arguments)]
+async fn upload_one_file(
+    app: &AppHandle,
+    sftp: &SftpSession,
+    local_full: &Path,
+    remote_full: &str,
+    rel_path: &str,
+    local_size: u64,
+    pct: f32,
+    counter_str: &str,
+    display: &str,
+    upload_start: std::time::Instant,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let mut local_file = tokio::fs::File::open(local_full)
+        .await
+        .map_err(|e| AppError::Validation(format!("Failed to open {local_full:?}: {e}")))?;
+
+    let mut remote_file = sftp.create(remote_full).await.map_err(|e| {
+        AppError::Validation(format!("Failed to create remote file {remote_full}: {e}"))
+    })?;
+
+    let mut bytes_written: u64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    loop {
+        let n = local_file
+            .read(&mut buf)
+            .await
+            .map_err(|e| AppError::Validation(format!("Failed to read {local_full:?}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        remote_file
+            .write_all(&buf[..n])
+            .await
+            .map_err(|e| AppError::Validation(format!("Failed to write {remote_full}: {e}")))?;
+        bytes_written += n as u64;
+
+        let elapsed = upload_start.elapsed().as_secs_f64();
+        let speed_str = if elapsed > 0.001 {
+            format!(
+                " - {:.1} MiB/s",
+                (bytes_written as f64 / 1_048_576.0) / elapsed
+            )
+        } else {
+            String::new()
+        };
+        let _ = app.emit(
+            "sync_progress",
+            ProgressEvent {
+                operation: "sync_uploading".to_string(),
+                file: rel_path.to_string(),
+                percent: pct,
+                message: format!("Uploading{counter_str} {display}{speed_str}"),
+                total_bytes: Some(local_size),
+                processed_bytes: Some(bytes_written),
+            },
+        );
+    }
+
+    // Drain pending write acks and wait for CLOSE - this is what surfaces a
+    // stalled server as an error on *this* file instead of the next one.
+    remote_file.shutdown().await.map_err(|e| {
+        AppError::Validation(format!("Failed to finish upload of {remote_full}: {e}"))
+    })?;
+
     Ok(())
 }
 
