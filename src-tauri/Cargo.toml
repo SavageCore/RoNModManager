@@ -15,11 +15,11 @@ name = "ronmodmanager_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.7.5", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 
 [dependencies]
-tauri = { version = "2.12.6", features = ["tray-icon"] }
+tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-deep-link = "2.6.3"
@@ -39,7 +39,7 @@ sevenz-rust2 = "0.27"
 xz2 = "0.1"
 semver = "1"
 dirs = "7"
-tauri-plugin-dialog = "2.8.4"
+tauri-plugin-dialog = "2.9.0"
 hex = "0.4"
 log = "0.4"
 env_logger = "0.11"
@@ -64,5 +64,5 @@ tokio = { version = "1", features = ["macros", "rt"] }
 mockito = "1"
 # `tauri::test` (mock runtime) is behind the `test` feature, and dependencies
 # are compiled without cfg(test), so it has to be requested explicitly here.
-tauri = { version = "2.12.6", features = ["test"] }
+tauri = { version = "2.13.0", features = ["test"] }
 
